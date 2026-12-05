@@ -1,0 +1,38 @@
+name: Assemble validated DST APK
+on: workflow_dispatch
+permissions:
+  contents: write
+concurrency:
+  group: assemble-release-20261206-015529
+  cancel-in-progress: false
+jobs:
+  assemble:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: v2.3.3-20261206.015529
+      APK: Ning-DST-2.3.3-20261206.015529.apk
+    steps:
+      - name: Download and verify the 18 draft parts
+        shell: bash
+        run: |
+          set -euo pipefail
+          rel=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json databaseId --jq .databaseId)
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases/$rel/assets?per_page=100" > inventory.json
+          jq -er '[.[][]|select(.name|test("^staging-part-[0-9]{3}[.]bin$"))] | sort_by(.name) | if length != 18 or any(.[];.state!="uploaded") then error("18 uploaded chunks required") else .[]|[.name,.id,.size]|@tsv end' inventory.json > parts.tsv
+          while read -r name id bytes; do printf '%s %s %s\n' "$name" "$id" "$bytes"; done < parts.tsv | xargs -P 6 -n 3 bash -euc '
+            gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$2" > "$1"
+            test "$(wc -c < "$1")" -eq "$3"
+          ' _
+          cat staging-part-???.bin > "$APK"
+          test "$(wc -c < "$APK")" -eq 1863697323
+          echo "198bada088e344ef4a8b0a0333a4c5e998f87f15402945819f3346986b096044  $APK" | sha256sum -c -
+          old=$(jq -r --arg name "$APK" '.[][]|select(.name==$name)|.id' inventory.json)
+          if test -n "$old"; then
+            digest=$(gh api "repos/$GITHUB_REPOSITORY/releases/assets/$old" --jq .digest)
+            if test "$digest" = "sha256:198bada088e344ef4a8b0a0333a4c5e998f87f15402945819f3346986b096044"; then exit 0; fi
+            echo "A conflicting APK asset already exists" >&2
+            exit 1
+          fi
+          gh release upload "$TAG" "$APK" -R "$GITHUB_REPOSITORY"
